@@ -18333,6 +18333,31 @@ static bool needs_backtrace(JSValue exc)
     return can_store_error_stack(exc) || can_add_backtrace(exc);
 }
 
+/* Invoke the debug trace handler for the opcode at pc_index.  The atoms
+   are passed directly - no heap allocation.  They are valid for the
+   lifetime of the bytecode object, which outlives the callback; the
+   embedder must call JS_DupAtom() if it needs to retain them.  Returns
+   -1 if the handler asked to abort or raised an exception. */
+static int js_debug_trace_at(JSContext *ctx, JSFunctionBytecode *b,
+                             uint32_t pc_index, int flags)
+{
+    int col_num = 0;
+    int line_num = find_line_num(ctx, b, pc_index, &col_num);
+    int ret = ctx->debug_trace(ctx, b->filename, b->func_name,
+                               line_num, col_num, flags,
+                               ctx->debug_trace_opaque);
+
+    if (ret != 0 || JS_HasException(ctx)) {
+        /* If the callback indicated failure but did not raise an
+           exception itself, synthesize a default one so the caller
+           never observes JS_UNINITIALIZED via JS_GetException(). */
+        if (ret != 0 && !JS_HasException(ctx))
+            JS_ThrowInternalError(ctx, "aborted by debugger");
+        return -1;
+    }
+    return 0;
+}
+
 /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
 static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                JSValueConst this_obj, JSValueConst new_target,
@@ -18480,30 +18505,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_debug):
         CASE(OP_debugger_stmt):
             if (unlikely(ctx->debug_trace)) {
-                int col_num = 0;
-                int line_num = -1;
-                uint32_t pc_index = (uint32_t)(pc - b->byte_code_buf - 1);
                 int flags = (pc[-1] == OP_debugger_stmt)
                                 ? JS_DEBUG_TRACE_DEBUGGER_STMT : 0;
-                line_num = find_line_num(ctx, b, pc_index, &col_num);
-
-                /* Pass the JSAtom values directly — no heap allocation.
-                   The atoms are valid for the lifetime of the bytecode
-                   object, which outlives the callback.  The embedder must
-                   call JS_DupAtom() if it needs to retain them. */
-                int ret = ctx->debug_trace(ctx, b->filename, b->func_name,
-                                           line_num, col_num, flags,
-                                           ctx->debug_trace_opaque);
-
-                if (ret != 0 || JS_HasException(ctx)) {
-                    /* If the callback indicated failure but did not raise
-                       an exception itself, synthesize a default one so the
-                       caller never observes JS_UNINITIALIZED via
-                       JS_GetException(). */
-                    if (ret != 0 && !JS_HasException(ctx))
-                        JS_ThrowInternalError(ctx, "aborted by debugger");
+                if (unlikely(js_debug_trace_at(ctx, b,
+                                               (uint32_t)(pc - b->byte_code_buf - 1),
+                                               flags) < 0))
                     goto exception;
-                }
             }
             BREAK;
         CASE(OP_push_i32):
@@ -18868,8 +18875,16 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                           vc(call_argv), 0);
                 if (unlikely(JS_IsException(ret_val)))
                     goto exception;
-                if (opcode == OP_tail_call)
+                if (opcode == OP_tail_call) {
+                    /* the frame returns right after the callee: report it
+                       while the locals are still reachable */
+                    if (unlikely(ctx->debug_trace) &&
+                        unlikely(js_debug_trace_at(ctx, b,
+                                                   (uint32_t)(pc - b->byte_code_buf - 3),
+                                                   JS_DEBUG_TRACE_RETURN) < 0))
+                        goto exception;
                     goto done;
+                }
                 for(i = -1; i < call_argc; i++)
                     JS_FreeValue(ctx, call_argv[i]);
                 sp -= call_argc + 1;
@@ -18905,8 +18920,14 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                           vc(call_argv), 0);
                 if (unlikely(JS_IsException(ret_val)))
                     goto exception;
-                if (opcode == OP_tail_call_method)
+                if (opcode == OP_tail_call_method) {
+                    if (unlikely(ctx->debug_trace) &&
+                        unlikely(js_debug_trace_at(ctx, b,
+                                                   (uint32_t)(pc - b->byte_code_buf - 3),
+                                                   JS_DEBUG_TRACE_RETURN) < 0))
+                        goto exception;
                     goto done;
+                }
                 for(i = -2; i < call_argc; i++)
                     JS_FreeValue(ctx, call_argv[i]);
                 sp -= call_argc + 2;
@@ -18944,9 +18965,19 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             }
             BREAK;
         CASE(OP_return):
+            if (unlikely(ctx->debug_trace) &&
+                unlikely(js_debug_trace_at(ctx, b,
+                                           (uint32_t)(pc - b->byte_code_buf - 1),
+                                           JS_DEBUG_TRACE_RETURN) < 0))
+                goto exception;
             ret_val = *--sp;
             goto done;
         CASE(OP_return_undef):
+            if (unlikely(ctx->debug_trace) &&
+                unlikely(js_debug_trace_at(ctx, b,
+                                           (uint32_t)(pc - b->byte_code_buf - 1),
+                                           JS_DEBUG_TRACE_RETURN) < 0))
+                goto exception;
             ret_val = JS_UNDEFINED;
             goto done;
 
@@ -21169,6 +21200,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             goto done_generator;
         CASE(OP_return_async):
         CASE(OP_initial_yield):
+            /* OP_initial_yield is a suspension, not a return */
+            if (unlikely(ctx->debug_trace) && pc[-1] == OP_return_async &&
+                unlikely(js_debug_trace_at(ctx, b,
+                                           (uint32_t)(pc - b->byte_code_buf - 1),
+                                           JS_DEBUG_TRACE_RETURN) < 0))
+                goto exception;
             ret_val = JS_UNDEFINED;
             goto done_generator;
 

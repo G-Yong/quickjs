@@ -556,7 +556,10 @@ JS_EXTERN JSValue JS_GetFunctionProto(JSContext *ctx);
    is parsed (e.g. by JS_Eval / JS_Compile) AFTER JS_SetDebugTraceHandler
    has been called will be instrumented; previously compiled bytecode
    will not invoke the callback.  In practice, install the handler before
-   evaluating any application code.
+   evaluating any application code.  JS_DEBUG_TRACE_RETURN events are
+   emitted by the interpreter instead, so they are reported for any
+   bytecode that runs while the handler is installed, including code
+   compiled before the handler was set.
 
    'filename' and 'funcname' are JSAtom values identifying the source file
    and enclosing function name.  They are valid only for the duration of
@@ -568,6 +571,14 @@ JS_EXTERN JSValue JS_GetFunctionProto(JSContext *ctx);
    against a known set of breakpoint locations. */
 /* Flags passed to JSDebugTraceFunc.  Use bitwise-AND to test specific bits. */
 #define JS_DEBUG_TRACE_DEBUGGER_STMT (1 << 0) /* triggered by `debugger;` statement */
+/* Triggered when a function returns, before its frame is popped, so
+   JS_GetStackDepth() still counts the returning function and its locals
+   are readable.  'line'/'col' identify the return statement (the return
+   value is on the stack and is not reported).  Without these events a
+   caller that finishes its expression and returns immediately after a
+   call - e.g. `return n * f(n - 1)` - produces no trace point of its
+   own, so a debugger stepping out of `f` cannot observe the frame. */
+#define JS_DEBUG_TRACE_RETURN (1 << 1)
 
 typedef int JSDebugTraceFunc(JSContext *ctx,
                              JSAtom filename,
