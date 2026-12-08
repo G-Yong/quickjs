@@ -35146,6 +35146,7 @@ typedef struct CodeContext {
     int pos;      /* position past the matched code pattern */
     int line_num; /* last visited OP_source_loc parameter or -1 */
     int col_num;  /* last visited OP_source_loc parameter or -1 */
+    bool skipped_debug; /* the last match skipped an OP_debug/OP_debugger_stmt */
     int op;
     int idx;
     int label;
@@ -35166,6 +35167,7 @@ static bool code_match(CodeContext *s, int pos, ...)
 
     line_num = -1;
     col_num = -1;
+    s->skipped_debug = false;
     va_start(ap, pos);
 
     for(;;) {
@@ -35190,6 +35192,7 @@ static bool code_match(CodeContext *s, int pos, ...)
                 col_num = get_u32(tab + pos + 5);
                 pos = pos_next;
             } else if (op == OP_debug || op == OP_debugger_stmt) {
+                s->skipped_debug = true;
                 pos = pos_next;
             } else {
                 break;
@@ -36292,7 +36295,10 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
                 /* detect and transform tail calls */
                 int argc;
                 argc = get_u16(bc_buf + pos + 1);
-                if (code_match(&cc, pos_next, OP_return, -1)) {
+                /* do not fold away a trace point sitting between the
+                   call and the return */
+                if (code_match(&cc, pos_next, OP_return, -1) &&
+                    !cc.skipped_debug) {
                     if (cc.line_num >= 0) line_num = cc.line_num;
                     if (cc.col_num >= 0) col_num = cc.col_num;
                     add_pc2line_info(s, bc_out.size, line_num, col_num);
@@ -36834,7 +36840,12 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
                 /* transformation: put_x(n) get_x(n) -> set_x(n) */
                 int idx;
                 idx = get_u16(bc_buf + pos + 1);
-                if (code_match(&cc, pos_next, op - 1, idx, -1)) {
+                /* The pattern may span a statement boundary: put_x ends
+                   one statement and get_x starts the next one.  Do not
+                   merge across an OP_debug, or the trace point of the
+                   second statement would be dropped. */
+                if (code_match(&cc, pos_next, op - 1, idx, -1) &&
+                    !cc.skipped_debug) {
                     if (cc.line_num >= 0) line_num = cc.line_num;
                     if (cc.col_num >= 0) col_num = cc.col_num;
                     add_pc2line_info(s, bc_out.size, line_num, col_num);
